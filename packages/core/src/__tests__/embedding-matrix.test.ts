@@ -65,6 +65,17 @@ describe("topKCosine", () => {
     expect(topKCosine(matrix, [0, 0], 2).every(t => t.score === 0)).toBe(true);
   });
 
+  test("truncates a fractional k instead of overrunning the heap", () => {
+    const matrix = buildEmbeddingMatrix([
+      { id: "best", embedding: blob([1, 0]) },
+      { id: "worse", embedding: blob([1, 1]) },
+    ]);
+    const top = topKCosine(matrix, [1, 0], 1.5);
+    expect(top.map(t => matrix.ids[t.index])).toEqual(["best"]);
+    expect(topKCosine(matrix, [1, 0], 0.5)).toEqual([]);
+    expect(topKCosine(matrix, [1, 0], NaN)).toEqual([]);
+  });
+
   test("returns nothing for a query of another dimension or k <= 0", () => {
     const matrix = buildEmbeddingMatrix([{ id: "x", embedding: blob([1, 0, 0]) }]);
     expect(topKCosine(matrix, [1, 0], 5)).toEqual([]);
@@ -82,7 +93,21 @@ describe("buildEmbeddingMatrix", () => {
     ]);
     expect(matrix.dim).toBe(3);
     expect(matrix.ids).toEqual(["a", "b"]);
-    expect(matrix.skipped).toBe(2);
+    expect(matrix.skippedDimension).toBe(1);
+    expect(matrix.skippedMissing).toBe(1);
+  });
+
+  test("treats empty blobs as missing, even when no row has a vector", () => {
+    const matrix = buildEmbeddingMatrix([
+      { id: "empty", embedding: new Uint8Array(0) },
+      { id: "odd", embedding: new Uint8Array(3) },
+    ]);
+    expect(matrix.dim).toBe(0);
+    expect(matrix.ids).toEqual([]);
+    expect(matrix.norms.length).toBe(0);
+    expect(matrix.skippedMissing).toBe(2);
+    expect(matrix.skippedDimension).toBe(0);
+    expect(topKCosine(matrix, [], 5)).toEqual([]);
   });
 
   test("reads blobs that are not 4-byte aligned", () => {

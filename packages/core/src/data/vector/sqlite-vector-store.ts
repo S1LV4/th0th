@@ -39,6 +39,9 @@ export class SQLiteVectorStore implements IVectorStore {
     0,
     Number.parseInt(process.env.SQLITE_VECTOR_CACHE_MAX_PROJECTS ?? '4', 10) || 0,
   );
+  /** Byte budget for all cached matrices together (27.8k x 1024 is ~110MB). */
+  private readonly maxCachedBytes =
+    Math.max(0, Number.parseFloat(process.env.SQLITE_VECTOR_CACHE_MAX_MB ?? '512') || 0) * 1024 * 1024;
 
   constructor() {
     const vectorConfig = config.get('vectorStore');
@@ -298,7 +301,9 @@ export class SQLiteVectorStore implements IVectorStore {
     projectId?: string
   ): Promise<SearchResult[]> {
     const queryEmbedding = await this.embeddingService.embed(query);
-    return this.rankAndHydrate(this.getMatrix(projectId), queryEmbedding, limit, projectId);
+    return this.consistentRead(() =>
+      this.rankAndHydrate(this.getMatrix(projectId), queryEmbedding, limit, projectId),
+    );
   }
 
   /**
@@ -323,35 +328,37 @@ export class SQLiteVectorStore implements IVectorStore {
     // matching the same 2-phase strategy used in searchFull.
     const prefilterLimit = 5000;
 
-    let rows: EmbeddingRow[];
+    return this.consistentRead(() => {
+      let rows: EmbeddingRow[];
 
-    if (projectId) {
-      const stmt = this.db.prepare(`
-        SELECT id, embedding
-        FROM vector_documents
-        WHERE project_id = ?
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `);
-      rows = stmt.all(projectId, prefilterLimit) as any;
-    } else {
-      const stmt = this.db.prepare(`
-        SELECT id, embedding
-        FROM vector_documents
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `);
-      rows = stmt.all(prefilterLimit) as any;
-    }
+      if (projectId) {
+        const stmt = this.db.prepare(`
+          SELECT id, embedding
+          FROM vector_documents
+          WHERE project_id = ?
+          ORDER BY updated_at DESC
+          LIMIT ?
+        `);
+        rows = stmt.all(projectId, prefilterLimit) as any;
+      } else {
+        const stmt = this.db.prepare(`
+          SELECT id, embedding
+          FROM vector_documents
+          ORDER BY updated_at DESC
+          LIMIT ?
+        `);
+        rows = stmt.all(prefilterLimit) as any;
+      }
 
-    logger.debug('Pre-filtered vector search', {
-      totalDocs: rows.length,
-      prefilterLimit,
-      projectId,
-      warning: 'Quality may be reduced - older relevant documents excluded',
+      logger.debug('Pre-filtered vector search', {
+        totalDocs: rows.length,
+        prefilterLimit,
+        projectId,
+        warning: 'Quality may be reduced - older relevant documents excluded',
+      });
+
+      return this.rankAndHydrate(buildEmbeddingMatrix(rows), queryEmbedding, limit, projectId);
     });
-
-    return this.rankAndHydrate(buildEmbeddingMatrix(rows), queryEmbedding, limit, projectId);
   }
 
   /**
@@ -525,7 +532,9 @@ export class SQLiteVectorStore implements IVectorStore {
     projectId?: string
   ): Promise<SearchResult[]> {
     try {
-      return this.rankAndHydrate(this.getMatrix(projectId), embedding, limit, projectId);
+      return this.consistentRead(() =>
+        this.rankAndHydrate(this.getMatrix(projectId), embedding, limit, projectId),
+      );
     } catch (error) {
       logger.error('Vector search by embedding failed', error as Error, { projectId });
       return [];
@@ -551,6 +560,32 @@ export class SQLiteVectorStore implements IVectorStore {
     return `${row.tc}:${row.dv}`;
   }
 
+  /**
+   * Ranking and hydration are separate reads, so a commit from another
+   * connection in between could pair a score with newer content. Re-run the
+   * read when the write stamp moved while it ran; give up after a few tries
+   * under constant writes rather than spin.
+   */
+  private consistentRead(read: () => SearchResult[]): SearchResult[] {
+    let results: SearchResult[] = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = this.writeStamp();
+      results = read();
+      if (this.writeStamp() === before) break;
+    }
+    return results;
+  }
+
+  private cachedBytes(): number {
+    let total = 0;
+    for (const { matrix } of this.matrixCache.values()) total += matrix.vectors.byteLength;
+    return total;
+  }
+
+  private evictOldest(): void {
+    this.matrixCache.delete(this.matrixCache.keys().next().value!);
+  }
+
   private getMatrix(projectId?: string): EmbeddingMatrix {
     const key = projectId ?? '';
     const stamp = this.writeStamp();
@@ -561,26 +596,45 @@ export class SQLiteVectorStore implements IVectorStore {
       this.matrixCache.set(key, cached);
       return cached.matrix;
     }
+    this.matrixCache.delete(key);
+
+    // Free older matrices before allocating the new one, so the peak stays
+    // near the budget. The size estimate needs a dimension: reuse the stale
+    // entry's, or any cached one's.
+    const dimHint = cached?.matrix.dim ?? this.matrixCache.values().next().value?.matrix.dim ?? 0;
+    const estimate = this.countDocuments(projectId) * dimHint * 4;
+    while (this.matrixCache.size > 0 && this.cachedBytes() + estimate > this.maxCachedBytes) {
+      this.evictOldest();
+    }
 
     const rows = (projectId
       ? this.db.prepare('SELECT id, embedding FROM vector_documents WHERE project_id = ?').all(projectId)
       : this.db.prepare('SELECT id, embedding FROM vector_documents').all()) as EmbeddingRow[];
     const matrix = buildEmbeddingMatrix(rows);
 
-    if (matrix.skipped > 0) {
+    if (matrix.skippedDimension > 0) {
       logger.warn('Vector rows skipped: embedding dimension differs from the rest of the project', {
         projectId,
-        skipped: matrix.skipped,
+        skipped: matrix.skippedDimension,
         dimension: matrix.dim,
         hint: 'Reindex the project after changing the embedding model',
       });
     }
+    if (matrix.skippedMissing > 0) {
+      logger.warn('Vector rows skipped: no usable embedding stored', {
+        projectId,
+        skipped: matrix.skippedMissing,
+      });
+    }
 
-    this.matrixCache.delete(key);
-    if (this.maxCachedMatrices > 0) {
+    const size = matrix.vectors.byteLength;
+    if (this.maxCachedMatrices > 0 && size <= this.maxCachedBytes) {
       this.matrixCache.set(key, { stamp, matrix });
-      while (this.matrixCache.size > this.maxCachedMatrices) {
-        this.matrixCache.delete(this.matrixCache.keys().next().value!);
+      while (
+        this.matrixCache.size > this.maxCachedMatrices ||
+        this.cachedBytes() > this.maxCachedBytes
+      ) {
+        this.evictOldest();
       }
     }
     return matrix;

@@ -18,8 +18,15 @@ export interface EmbeddingMatrix {
   dim: number;
   vectors: Float32Array;
   norms: Float64Array;
-  /** Rows dropped because their dimension differs from the dominant one. */
-  skipped: number;
+  /** Rows with no usable embedding: NULL, empty, or not whole float32s. */
+  skippedMissing: number;
+  /** Rows whose dimension differs from the dominant one. */
+  skippedDimension: number;
+}
+
+function usableDim(embedding: Uint8Array | null): number {
+  if (!embedding || embedding.byteLength === 0 || embedding.byteLength % 4 !== 0) return 0;
+  return embedding.byteLength / 4;
 }
 
 export interface ScoredIndex {
@@ -34,10 +41,11 @@ export interface ScoredIndex {
  */
 export function buildEmbeddingMatrix(rows: EmbeddingRow[]): EmbeddingMatrix {
   const dimCounts = new Map<number, number>();
+  let missing = 0;
   for (const row of rows) {
-    if (!row.embedding || row.embedding.byteLength % 4 !== 0) continue;
-    const d = row.embedding.byteLength / 4;
-    if (d > 0) dimCounts.set(d, (dimCounts.get(d) ?? 0) + 1);
+    const d = usableDim(row.embedding);
+    if (d === 0) missing++;
+    else dimCounts.set(d, (dimCounts.get(d) ?? 0) + 1);
   }
 
   let dim = 0;
@@ -58,8 +66,8 @@ export function buildEmbeddingMatrix(rows: EmbeddingRow[]): EmbeddingMatrix {
 
   let n = 0;
   for (const row of rows) {
-    if (!row.embedding || row.embedding.byteLength !== dim * 4) continue;
-    bytes.set(row.embedding, n * dim * 4);
+    if (dim === 0 || usableDim(row.embedding) !== dim) continue;
+    bytes.set(row.embedding!, n * dim * 4);
     const base = n * dim;
     let sq = 0;
     for (let j = 0; j < dim; j++) {
@@ -71,7 +79,14 @@ export function buildEmbeddingMatrix(rows: EmbeddingRow[]): EmbeddingMatrix {
     n++;
   }
 
-  return { ids, dim, vectors, norms, skipped: rows.length - best };
+  return {
+    ids,
+    dim,
+    vectors,
+    norms,
+    skippedMissing: missing,
+    skippedDimension: rows.length - missing - best,
+  };
 }
 
 /**
@@ -85,14 +100,16 @@ export function topKCosine(
 ): ScoredIndex[] {
   const { dim, vectors, norms } = matrix;
   const n = norms.length;
-  if (k <= 0 || n === 0 || query.length !== dim) return [];
+  // A fractional k would size the heap below the number of insertions it allows.
+  const kInt = Math.floor(k);
+  if (!(kInt > 0) || n === 0 || query.length !== dim) return [];
 
   const q = Float64Array.from(query as ArrayLike<number>);
   let qsq = 0;
   for (let j = 0; j < dim; j++) qsq += q[j] * q[j];
   const qNorm = Math.sqrt(qsq);
 
-  const size = Math.min(k, n);
+  const size = Math.min(kInt, n);
   // Min-heap of the best `size` so far; heap[0] is the weakest. "Weaker" means
   // lower score, or equal score and later row, so ties resolve exactly like the
   // previous stable sort of every score (earlier row wins).

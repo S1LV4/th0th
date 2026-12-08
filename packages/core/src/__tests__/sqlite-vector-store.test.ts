@@ -307,13 +307,77 @@ describe("SQLiteVectorStore", () => {
     });
 
     test("sees writes committed by another connection", async () => {
+      // Insert a new best match from outside: a stale matrix never loaded its
+      // id, so it can only rank first if the cache was rebuilt.
       const { Database } = await import("bun:sqlite");
       const other = new Database(testDbPath);
-      other.prepare("DELETE FROM vector_documents WHERE id = ?").run("doc2");
+      other
+        .prepare("INSERT INTO vector_documents (id, project_id, content, metadata, embedding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run("ext", "p1", "Elixir actors", "{}", Buffer.from(new Float32Array(generateMockEmbedding("Elixir actors")).buffer), Date.now(), Date.now());
       other.close();
 
-      const ids = (await store.search("JavaScript runtime environment", 10, "p1")).map(r => r.id);
-      expect(ids).toEqual(["doc1"]);
+      expect((await store.search("Elixir actors", 10, "p1"))[0].id).toBe("ext");
+    });
+
+    test("re-reads when another connection commits between ranking and hydration", async () => {
+      const { Database } = await import("bun:sqlite");
+      const anyStore = store as any;
+      const original = anyStore.getMatrix.bind(store);
+      let interfered = false;
+      anyStore.getMatrix = (projectId?: string) => {
+        const matrix = original(projectId);
+        if (!interfered) {
+          interfered = true;
+          const other = new Database(testDbPath);
+          other
+            .prepare("UPDATE vector_documents SET content = ?, embedding = ? WHERE id = ?")
+            .run("Haskell monads", Buffer.from(new Float32Array(generateMockEmbedding("Haskell monads")).buffer), "doc1");
+          other.close();
+        }
+        return matrix;
+      };
+
+      const results = await store.search("TypeScript programming language", 10, "p1");
+      const doc1 = results.find(r => r.id === "doc1")!;
+      expect(doc1.content).toBe("Haskell monads");
+      // The score must come from the new embedding, not the cached one (~1.0).
+      expect(doc1.score).toBeLessThan(0.999);
+    });
+
+    test("truncates a fractional limit", async () => {
+      const results = await store.search("TypeScript programming language", 1.5, "p1");
+      expect(results.map(r => r.id)).toEqual(["doc1"]);
+    });
+  });
+
+  describe("search cache memory budget", () => {
+    afterEach(() => {
+      delete process.env.SQLITE_VECTOR_CACHE_MAX_MB;
+    });
+
+    async function storeWithBudget(mb: string) {
+      await store.close();
+      process.env.SQLITE_VECTOR_CACHE_MAX_MB = mb;
+      store = new SQLiteVectorStore();
+      for (const p of ["a", "b", "c"]) {
+        await store.addDocument(`${p}1`, `doc of ${p}`, { projectId: p });
+      }
+      return store as any;
+    }
+
+    test("evicts the oldest matrices to stay within the byte budget", async () => {
+      // One 384-dim vector is 1536 bytes; a 0.003MB budget (~3145 bytes) fits two.
+      const s = await storeWithBudget("0.003");
+      for (const p of ["a", "b", "c"]) await store.search("doc", 1, p);
+      expect([...s.matrixCache.keys()]).toEqual(["b", "c"]);
+      expect(s.cachedBytes()).toBeLessThanOrEqual(0.003 * 1024 * 1024);
+    });
+
+    test("does not cache a matrix larger than the budget, but still answers", async () => {
+      const s = await storeWithBudget("0.001");
+      const results = await store.search("doc of a", 1, "a");
+      expect(results[0].id).toBe("a1");
+      expect(s.matrixCache.size).toBe(0);
     });
   });
 
