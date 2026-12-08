@@ -52,7 +52,7 @@
     "ai": "^6.0.66",
     "glob": "^10.0.0",
     "ignore": "^5.3.0",
-    "minimatch": "^9.0.0",
+    "minimatch": "^11.0.8",
     "ollama-ai-provider": "1.2.0",
     "prisma-adapter-bun-sqlite": "^0.6.7"
   },

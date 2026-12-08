@@ -17,8 +17,17 @@ import { SearchResult, SearchSource } from '@th0th-ai/shared';
 import { config } from '@th0th-ai/shared';
 import { logger } from '@th0th-ai/shared';
 import { EmbeddingService as ChromaEmbeddingService } from '../chromadb/vector-store.js';
+import { buildEmbeddingMatrix, topKCosine, type EmbeddingMatrix, type EmbeddingRow } from './embedding-matrix.js';
 import fs from 'fs';
 import path from 'path';
+
+/** Rows per batch when a cold scan streams instead of building the full matrix. */
+const STREAM_BATCH_ROWS = 2048;
+
+interface RankedId {
+  id: string;
+  score: number;
+}
 
 /**
  * Vector Store implementation using SQLite
@@ -27,6 +36,20 @@ export class SQLiteVectorStore implements IVectorStore {
   private db!: Database;
   private dbPath: string;
   private embeddingService: ChromaEmbeddingService;
+
+  /**
+   * Packed embeddings per project ('' = all projects), so repeated queries do
+   * not re-read and re-decode every blob. Each entry carries the write stamp
+   * it was built at and is rebuilt when the stamp moves (see writeStamp).
+   */
+  private matrixCache = new Map<string, { stamp: string; matrix: EmbeddingMatrix }>();
+  private readonly maxCachedMatrices = Math.max(
+    0,
+    Number.parseInt(process.env.SQLITE_VECTOR_CACHE_MAX_PROJECTS ?? '4', 10) || 0,
+  );
+  /** Byte budget for all cached matrices together (27.8k x 1024 is ~110MB). */
+  private readonly maxCachedBytes =
+    Math.max(0, Number.parseFloat(process.env.SQLITE_VECTOR_CACHE_MAX_MB ?? '512') || 0) * 1024 * 1024;
 
   constructor() {
     const vectorConfig = config.get('vectorStore');
@@ -245,19 +268,25 @@ export class SQLiteVectorStore implements IVectorStore {
     projectId?: string
   ): Promise<SearchResult[]> {
     try {
-      // Check document count and warn if large dataset
-      const stats = await this.getStats(projectId);
-      
-      if (stats.totalDocuments > 10000) {
+      // COUNT(*) only: getStats() also sums the length of every row's
+      // content, which is a full read of the table on every query.
+      const totalDocuments = this.countDocuments(projectId);
+
+      if (totalDocuments > 10000) {
         logger.warn('SQLite vector search is O(n) and may be slow for large datasets.', {
-          documents: stats.totalDocuments,
+          documents: totalDocuments,
           projectId,
           recommendation: 'Consider PostgreSQL with pgvector for better performance (set VECTOR_STORE_TYPE=postgres)'
         });
       }
-      
-      // Auto-enable prefilter for large datasets to prevent OOM
-      if (process.env.SQLITE_VECTOR_PREFILTER === 'true' || stats.totalDocuments > 5000) {
+
+      // Above the threshold, fall back to the recency prefilter to bound
+      // memory. The packed matrix costs dim*4 bytes per row (27k x 1024 is
+      // ~110MB), so the threshold sits far higher than the old 5000, which
+      // silently dropped older but relevant chunks on mid-sized projects.
+      const autoThreshold =
+        Number.parseInt(process.env.SQLITE_VECTOR_PREFILTER_THRESHOLD ?? '', 10) || 50000;
+      if (process.env.SQLITE_VECTOR_PREFILTER === 'true' || totalDocuments > autoThreshold) {
         return this.searchWithPrefilter(query, limit, projectId);
       }
 
@@ -279,64 +308,10 @@ export class SQLiteVectorStore implements IVectorStore {
     limit: number,
     projectId?: string
   ): Promise<SearchResult[]> {
-    // Generate query embedding
     const queryEmbedding = await this.embeddingService.embed(query);
-
-    // Phase 1: Load only id + embedding for similarity ranking (avoid loading content/metadata)
-    let rows: Array<{ id: string; embedding: Buffer }>;
-
-    if (projectId) {
-      const stmt = this.db.prepare(`
-        SELECT id, embedding
-        FROM vector_documents
-        WHERE project_id = ?
-      `);
-      rows = stmt.all(projectId) as any;
-    } else {
-      const stmt = this.db.prepare(`
-        SELECT id, embedding
-        FROM vector_documents
-      `);
-      rows = stmt.all() as any;
-    }
-
-    // Calculate cosine similarity and pick top-N
-    const scored = rows.map(row => {
-      const embedding = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, row.embedding.length / 4);
-      return {
-        id: row.id,
-        score: this.cosineSimilarity(queryEmbedding, Array.from(embedding)),
-      };
-    });
-
-    scored.sort((a, b) => b.score - a.score);
-    const topIds = scored.slice(0, limit);
-
-    if (topIds.length === 0) return [];
-
-    // Phase 2: Fetch full content/metadata only for top-N results
-    const placeholders = topIds.map(() => '?').join(',');
-    const fullStmt = this.db.prepare(`
-      SELECT id, content, metadata
-      FROM vector_documents
-      WHERE id IN (${placeholders})
-    `);
-    const fullDocs = fullStmt.all(...topIds.map(r => r.id)) as Array<{
-      id: string; content: string; metadata: string;
-    }>;
-
-    const docMap = new Map(fullDocs.map(d => [d.id, d]));
-
-    return topIds.map(r => {
-      const doc = docMap.get(r.id)!;
-      return {
-        id: r.id,
-        content: doc.content,
-        score: r.score,
-        source: SearchSource.VECTOR,
-        metadata: JSON.parse(doc.metadata),
-      };
-    });
+    return this.consistentRead(() =>
+      this.hydrate(this.rankProject(projectId, queryEmbedding, limit)),
+    );
   }
 
   /**
@@ -361,66 +336,36 @@ export class SQLiteVectorStore implements IVectorStore {
     // matching the same 2-phase strategy used in searchFull.
     const prefilterLimit = 5000;
 
-    let rows: Array<{ id: string; embedding: Buffer }>;
+    return this.consistentRead(() => {
+      let rows: EmbeddingRow[];
 
-    if (projectId) {
-      const stmt = this.db.prepare(`
-        SELECT id, embedding
-        FROM vector_documents
-        WHERE project_id = ?
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `);
-      rows = stmt.all(projectId, prefilterLimit) as any;
-    } else {
-      const stmt = this.db.prepare(`
-        SELECT id, embedding
-        FROM vector_documents
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `);
-      rows = stmt.all(prefilterLimit) as any;
-    }
+      if (projectId) {
+        const stmt = this.db.prepare(`
+          SELECT id, embedding
+          FROM vector_documents
+          WHERE project_id = ?
+          ORDER BY updated_at DESC
+          LIMIT ?
+        `);
+        rows = stmt.all(projectId, prefilterLimit) as any;
+      } else {
+        const stmt = this.db.prepare(`
+          SELECT id, embedding
+          FROM vector_documents
+          ORDER BY updated_at DESC
+          LIMIT ?
+        `);
+        rows = stmt.all(prefilterLimit) as any;
+      }
 
-    logger.debug('Pre-filtered vector search', {
-      totalDocs: rows.length,
-      prefilterLimit,
-      projectId,
-      warning: 'Quality may be reduced - older relevant documents excluded',
-    });
+      logger.debug('Pre-filtered vector search', {
+        totalDocs: rows.length,
+        prefilterLimit,
+        projectId,
+        warning: 'Quality may be reduced - older relevant documents excluded',
+      });
 
-    // Phase 1: score all rows, pick top-N
-    const scored = rows.map(row => {
-      const emb = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, row.embedding.length / 4);
-      return { id: row.id, score: this.cosineSimilarity(queryEmbedding, Array.from(emb)) };
-    });
-    scored.sort((a, b) => b.score - a.score);
-    const topIds = scored.slice(0, limit);
-
-    if (topIds.length === 0) return [];
-
-    // Phase 2: fetch content + metadata only for top-N
-    const placeholders = topIds.map(() => '?').join(',');
-    const fullStmt = this.db.prepare(`
-      SELECT id, content, metadata
-      FROM vector_documents
-      WHERE id IN (${placeholders})
-    `);
-    const fullDocs = fullStmt.all(...topIds.map(r => r.id)) as Array<{
-      id: string; content: string; metadata: string;
-    }>;
-
-    const docMap = new Map(fullDocs.map(d => [d.id, d]));
-
-    return topIds.map(r => {
-      const doc = docMap.get(r.id)!;
-      return {
-        id: r.id,
-        content: doc.content,
-        score: r.score,
-        source: SearchSource.VECTOR,
-        metadata: JSON.parse(doc.metadata),
-      };
+      return this.hydrate(this.rankMatrix(buildEmbeddingMatrix(rows), queryEmbedding, limit, projectId));
     });
   }
 
@@ -587,24 +532,6 @@ export class SQLiteVectorStore implements IVectorStore {
   }
 
   /**
-   * Calculate cosine similarity between two vectors
-   */
-  private cosineSimilarity(a: number[], b: number[]): number {
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-    
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-    
-    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    return denominator === 0 ? 0 : dotProduct / denominator;
-  }
-
-  /**
    * Search by pre-computed embedding vector
    */
   async searchByEmbedding(
@@ -613,73 +540,228 @@ export class SQLiteVectorStore implements IVectorStore {
     projectId?: string
   ): Promise<SearchResult[]> {
     try {
-      // Phase 1: Load only id + embedding for similarity ranking
-      let rows: Array<{ id: string; embedding: Buffer }>;
-
-      if (projectId) {
-        const stmt = this.db.prepare(`
-          SELECT id, embedding
-          FROM vector_documents
-          WHERE project_id = ?
-        `);
-        rows = stmt.all(projectId) as any;
-      } else {
-        const stmt = this.db.prepare(`
-          SELECT id, embedding
-          FROM vector_documents
-        `);
-        rows = stmt.all() as any;
-      }
-
-      if (rows.length > 5000) {
-        logger.warn('searchByEmbedding scanning large dataset', {
-          documents: rows.length,
-          projectId,
-        });
-      }
-
-      // Calculate cosine similarity and pick top-N
-      const scored = rows.map(row => {
-        const docEmbedding = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, row.embedding.length / 4);
-        return {
-          id: row.id,
-          score: this.cosineSimilarity(embedding, Array.from(docEmbedding)),
-        };
-      });
-
-      scored.sort((a, b) => b.score - a.score);
-      const topIds = scored.slice(0, limit);
-
-      if (topIds.length === 0) return [];
-
-      // Phase 2: Fetch full content/metadata only for top-N results
-      const placeholders = topIds.map(() => '?').join(',');
-      const fullStmt = this.db.prepare(`
-        SELECT id, content, metadata
-        FROM vector_documents
-        WHERE id IN (${placeholders})
-      `);
-      const fullDocs = fullStmt.all(...topIds.map(r => r.id)) as Array<{
-        id: string; content: string; metadata: string;
-      }>;
-
-      const docMap = new Map(fullDocs.map(d => [d.id, d]));
-
-      return topIds.map(r => {
-        const doc = docMap.get(r.id)!;
-        return {
-          id: r.id,
-          content: doc.content,
-          score: r.score,
-          source: SearchSource.VECTOR,
-          metadata: JSON.parse(doc.metadata),
-        };
-      });
-
+      return this.consistentRead(() =>
+        this.hydrate(this.rankProject(projectId, embedding, limit)),
+      );
     } catch (error) {
       logger.error('Vector search by embedding failed', error as Error, { projectId });
       return [];
     }
+  }
+
+  private countDocuments(projectId?: string): number {
+    const row = projectId
+      ? (this.db.prepare('SELECT COUNT(*) AS count FROM vector_documents WHERE project_id = ?').get(projectId) as { count: number } | null)
+      : (this.db.prepare('SELECT COUNT(*) AS count FROM vector_documents').get() as { count: number } | null);
+    return row?.count ?? 0;
+  }
+
+  /**
+   * Changes whenever the table may have changed: total_changes() counts rows
+   * written through this connection (both this class and the collections
+   * share it), data_version moves when another connection commits to the file.
+   */
+  private writeStamp(): string {
+    const row = this.db
+      .prepare('SELECT total_changes() AS tc, (SELECT data_version FROM pragma_data_version) AS dv')
+      .get() as { tc: number; dv: number };
+    return `${row.tc}:${row.dv}`;
+  }
+
+  /**
+   * Ranking and hydration are separate reads, so a commit from another
+   * connection in between could pair a score with newer content. Re-run the
+   * read when the write stamp moved while it ran; give up after a few tries
+   * under constant writes rather than spin.
+   */
+  private consistentRead(read: () => SearchResult[]): SearchResult[] {
+    let results: SearchResult[] = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = this.writeStamp();
+      results = read();
+      if (this.writeStamp() === before) break;
+    }
+    return results;
+  }
+
+  private cachedBytes(): number {
+    let total = 0;
+    for (const { matrix } of this.matrixCache.values()) total += matrix.vectors.byteLength;
+    return total;
+  }
+
+  private evictOldest(): void {
+    this.matrixCache.delete(this.matrixCache.keys().next().value!);
+  }
+
+  /**
+   * Rank a project's vectors against the query. A cached matrix is reused
+   * while the write stamp holds. Otherwise the matrix is rebuilt and cached
+   * when it fits the cache budget; when it would not be cached anyway, the
+   * rows are scanned in bounded batches instead, so a cold search never holds
+   * the whole project in memory at once.
+   */
+  private rankProject(
+    projectId: string | undefined,
+    queryEmbedding: ArrayLike<number>,
+    limit: number,
+  ): RankedId[] {
+    const key = projectId ?? '';
+    const stamp = this.writeStamp();
+    const cached = this.matrixCache.get(key);
+    if (cached && cached.stamp === stamp) {
+      // Re-insert to mark as most recently used.
+      this.matrixCache.delete(key);
+      this.matrixCache.set(key, cached);
+      return this.rankMatrix(cached.matrix, queryEmbedding, limit, projectId);
+    }
+    this.matrixCache.delete(key);
+
+    // Stored vectors that can match the query have its dimension.
+    const estimate = this.countDocuments(projectId) * queryEmbedding.length * 4;
+    if (this.maxCachedMatrices === 0 || estimate > this.maxCachedBytes) {
+      return this.rankStreaming(projectId, queryEmbedding, limit);
+    }
+
+    // Free older matrices before allocating the new one, so the peak stays
+    // near the budget.
+    while (this.matrixCache.size > 0 && this.cachedBytes() + estimate > this.maxCachedBytes) {
+      this.evictOldest();
+    }
+
+    const rows = (projectId
+      ? this.db.prepare('SELECT id, embedding FROM vector_documents WHERE project_id = ?').all(projectId)
+      : this.db.prepare('SELECT id, embedding FROM vector_documents').all()) as EmbeddingRow[];
+    const matrix = buildEmbeddingMatrix(rows);
+    this.warnSkipped(projectId, matrix.skippedMissing, matrix.skippedDimension, matrix.dim);
+
+    if (matrix.vectors.byteLength <= this.maxCachedBytes) {
+      this.matrixCache.set(key, { stamp, matrix });
+      while (
+        this.matrixCache.size > this.maxCachedMatrices ||
+        this.cachedBytes() > this.maxCachedBytes
+      ) {
+        this.evictOldest();
+      }
+    }
+    return this.rankMatrix(matrix, queryEmbedding, limit, projectId);
+  }
+
+  /**
+   * Exact top-k over rows read in batches of STREAM_BATCH_ROWS. Rows whose
+   * dimension differs from the query's cannot be compared and are skipped.
+   * Ties resolve by scan order, as in the matrix path.
+   */
+  private rankStreaming(
+    projectId: string | undefined,
+    queryEmbedding: ArrayLike<number>,
+    limit: number,
+  ): RankedId[] {
+    const dim = queryEmbedding.length;
+    const candidates: Array<RankedId & { order: number }> = [];
+    let batch: EmbeddingRow[] = [];
+    let offset = 0;
+    let missing = 0;
+    let otherDim = 0;
+
+    const flush = () => {
+      if (batch.length === 0) return;
+      const matrix = buildEmbeddingMatrix(batch, dim);
+      missing += matrix.skippedMissing;
+      otherDim += matrix.skippedDimension;
+      for (const t of topKCosine(matrix, queryEmbedding, limit)) {
+        candidates.push({ id: matrix.ids[t.index], score: t.score, order: offset + t.index });
+      }
+      offset += matrix.ids.length;
+      batch = [];
+    };
+
+    const stmt = projectId
+      ? this.db.prepare('SELECT id, embedding FROM vector_documents WHERE project_id = ?')
+      : this.db.prepare('SELECT id, embedding FROM vector_documents');
+    const rows = (projectId ? stmt.iterate(projectId) : stmt.iterate()) as Iterable<EmbeddingRow>;
+    for (const row of rows) {
+      batch.push(row);
+      if (batch.length >= STREAM_BATCH_ROWS) flush();
+    }
+    flush();
+
+    this.warnSkipped(projectId, missing, otherDim, dim);
+    candidates.sort((a, b) => b.score - a.score || a.order - b.order);
+    return candidates.slice(0, Math.max(0, Math.floor(limit) || 0)).map(({ id, score }) => ({ id, score }));
+  }
+
+  private warnSkipped(
+    projectId: string | undefined,
+    missing: number,
+    otherDim: number,
+    dimension: number,
+  ): void {
+    if (otherDim > 0) {
+      logger.warn('Vector rows skipped: embedding dimension differs from the rest of the project', {
+        projectId,
+        skipped: otherDim,
+        dimension,
+        hint: 'Reindex the project after changing the embedding model',
+      });
+    }
+    if (missing > 0) {
+      logger.warn('Vector rows skipped: no usable embedding stored', {
+        projectId,
+        skipped: missing,
+      });
+    }
+  }
+
+  private rankMatrix(
+    matrix: EmbeddingMatrix,
+    queryEmbedding: ArrayLike<number>,
+    limit: number,
+    projectId?: string,
+  ): RankedId[] {
+    if (matrix.ids.length > 0 && queryEmbedding.length !== matrix.dim) {
+      logger.warn('Query embedding dimension differs from the stored vectors', {
+        projectId,
+        queryDimension: queryEmbedding.length,
+        storedDimension: matrix.dim,
+        hint: 'Reindex the project after changing the embedding model',
+      });
+      return [];
+    }
+    return topKCosine(matrix, queryEmbedding, limit).map(t => ({
+      id: matrix.ids[t.index],
+      score: t.score,
+    }));
+  }
+
+  /**
+   * Load content/metadata for the ranked ids only, keeping their order.
+   */
+  private hydrate(ranked: RankedId[]): SearchResult[] {
+    if (ranked.length === 0) return [];
+
+    const placeholders = ranked.map(() => '?').join(',');
+    const fullDocs = this.db.prepare(`
+      SELECT id, content, metadata
+      FROM vector_documents
+      WHERE id IN (${placeholders})
+    `).all(...ranked.map(r => r.id)) as Array<{ id: string; content: string; metadata: string }>;
+
+    const docMap = new Map(fullDocs.map(d => [d.id, d]));
+
+    const results: SearchResult[] = [];
+    for (const r of ranked) {
+      const doc = docMap.get(r.id);
+      if (!doc) continue;
+      results.push({
+        id: r.id,
+        content: doc.content,
+        score: r.score,
+        source: SearchSource.VECTOR,
+        metadata: JSON.parse(doc.metadata || '{}'),
+      });
+    }
+    return results;
   }
 
   /**
@@ -709,6 +791,7 @@ export class SQLiteVectorStore implements IVectorStore {
    */
   async close(): Promise<void> {
     try {
+      this.matrixCache.clear();
       this.db?.close();
       logger.info('SQLite Vector Store closed');
     } catch (error) {

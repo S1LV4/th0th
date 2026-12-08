@@ -275,6 +275,177 @@ describe("SQLiteVectorStore", () => {
     });
   });
 
+  // The packed embedding matrix is cached per project: every write path must
+  // invalidate it, or searches would return stale or deleted chunks.
+  describe("search cache invalidation", () => {
+    // Pin the cache on: with it disabled by the environment (e.g. .env), every
+    // search would rebuild and these tests would pass without testing anything.
+    const saved: Record<string, string | undefined> = {};
+    const pinned = { SQLITE_VECTOR_CACHE_MAX_PROJECTS: "4", SQLITE_VECTOR_CACHE_MAX_MB: "512" };
+
+    beforeEach(async () => {
+      for (const [k, v] of Object.entries(pinned)) {
+        saved[k] = process.env[k];
+        process.env[k] = v;
+      }
+      await store.close();
+      store = new SQLiteVectorStore();
+
+      await store.addDocument("doc1", "TypeScript programming language", { projectId: "p1" });
+      await store.addDocument("doc2", "JavaScript runtime environment", { projectId: "p1" });
+      await store.search("warm the cache", 10, "p1");
+      expect((store as any).matrixCache.has("p1")).toBe(true);
+    });
+
+    afterEach(() => {
+      for (const k of Object.keys(pinned)) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+
+    test("sees documents added after a search", async () => {
+      await store.addDocuments([{ id: "doc3", content: "Rust systems", metadata: { projectId: "p1" } }]);
+      const ids = (await store.search("Rust systems", 10, "p1")).map(r => r.id);
+      expect(ids).toContain("doc3");
+      expect(ids[0]).toBe("doc3");
+    });
+
+    test("drops documents deleted after a search", async () => {
+      await store.delete("doc1");
+      const ids = (await store.search("TypeScript programming language", 10, "p1")).map(r => r.id);
+      expect(ids).toEqual(["doc2"]);
+    });
+
+    test("sees writes made through a collection", async () => {
+      const collection = await store.getCollection("p1");
+      await collection.add([{ id: "doc9", content: "Go concurrency", metadata: {} }]);
+      expect((await store.search("Go concurrency", 1, "p1"))[0].id).toBe("doc9");
+
+      await collection.delete(["doc9"]);
+      expect((await store.search("Go concurrency", 10, "p1")).map(r => r.id)).not.toContain("doc9");
+    });
+
+    test("sees writes committed by another connection", async () => {
+      // Insert a new best match from outside: a stale matrix never loaded its
+      // id, so it can only rank first if the cache was rebuilt.
+      const { Database } = await import("bun:sqlite");
+      const other = new Database(testDbPath);
+      other
+        .prepare("INSERT INTO vector_documents (id, project_id, content, metadata, embedding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run("ext", "p1", "Elixir actors", "{}", Buffer.from(new Float32Array(generateMockEmbedding("Elixir actors")).buffer), Date.now(), Date.now());
+      other.close();
+
+      expect((await store.search("Elixir actors", 10, "p1"))[0].id).toBe("ext");
+    });
+
+    test("re-reads when another connection commits between ranking and hydration", async () => {
+      const { Database } = await import("bun:sqlite");
+      const anyStore = store as any;
+      const original = anyStore.rankProject.bind(store);
+      let interfered = false;
+      anyStore.rankProject = (...args: unknown[]) => {
+        const ranked = original(...args);
+        if (!interfered) {
+          interfered = true;
+          const other = new Database(testDbPath);
+          other
+            .prepare("UPDATE vector_documents SET content = ?, embedding = ? WHERE id = ?")
+            .run("Haskell monads", Buffer.from(new Float32Array(generateMockEmbedding("Haskell monads")).buffer), "doc1");
+          other.close();
+        }
+        return ranked;
+      };
+
+      const results = await store.search("TypeScript programming language", 10, "p1");
+      const doc1 = results.find(r => r.id === "doc1")!;
+      expect(doc1.content).toBe("Haskell monads");
+      // The score must come from the new embedding, not the cached one (~1.0).
+      expect(doc1.score).toBeLessThan(0.999);
+    });
+
+    test("truncates a fractional limit", async () => {
+      const results = await store.search("TypeScript programming language", 1.5, "p1");
+      expect(results.map(r => r.id)).toEqual(["doc1"]);
+    });
+  });
+
+  describe("search cache memory budget", () => {
+    const saved = { mb: process.env.SQLITE_VECTOR_CACHE_MAX_MB, projects: process.env.SQLITE_VECTOR_CACHE_MAX_PROJECTS };
+
+    afterEach(() => {
+      if (saved.mb === undefined) delete process.env.SQLITE_VECTOR_CACHE_MAX_MB;
+      else process.env.SQLITE_VECTOR_CACHE_MAX_MB = saved.mb;
+      if (saved.projects === undefined) delete process.env.SQLITE_VECTOR_CACHE_MAX_PROJECTS;
+      else process.env.SQLITE_VECTOR_CACHE_MAX_PROJECTS = saved.projects;
+    });
+
+    async function storeWithBudget(mb: string) {
+      await store.close();
+      process.env.SQLITE_VECTOR_CACHE_MAX_MB = mb;
+      process.env.SQLITE_VECTOR_CACHE_MAX_PROJECTS = "4";
+      store = new SQLiteVectorStore();
+      for (const p of ["a", "b", "c"]) {
+        await store.addDocument(`${p}1`, `doc of ${p}`, { projectId: p });
+      }
+      return store as any;
+    }
+
+    test("evicts the oldest matrices to stay within the byte budget", async () => {
+      // One 384-dim vector is 1536 bytes; a 0.003MB budget (~3145 bytes) fits two.
+      const s = await storeWithBudget("0.003");
+      for (const p of ["a", "b", "c"]) await store.search("doc", 1, p);
+      expect([...s.matrixCache.keys()]).toEqual(["b", "c"]);
+      expect(s.cachedBytes()).toBeLessThanOrEqual(0.003 * 1024 * 1024);
+    });
+
+    test("streams a cold scan that exceeds the budget, same ranking as the matrix", async () => {
+      // 5000 docs cross the 2048-row batch boundary twice; repeated texts make
+      // exact score ties. Inserted directly: addDocuments would embed one by one.
+      await storeWithBudget("512");
+      const { Database } = await import("bun:sqlite");
+      const direct = new Database(testDbPath);
+      const ins = direct.prepare(
+        "INSERT INTO vector_documents (id, project_id, content, metadata, embedding, created_at, updated_at) VALUES (?, 'big', ?, '{}', ?, 0, 0)",
+      );
+      const blobs = new Map<string, Buffer>();
+      direct.transaction(() => {
+        for (let i = 0; i < 5000; i++) {
+          const text = `stream doc ${i % 1700}`;
+          if (!blobs.has(text)) blobs.set(text, Buffer.from(new Float32Array(generateMockEmbedding(text)).buffer));
+          ins.run(`s${i}`, text, blobs.get(text)!);
+        }
+      })();
+      direct.close();
+
+      const queries = ["stream doc 7", "stream doc 1234", "anything else"];
+      const viaMatrix = [];
+      for (const q of queries) viaMatrix.push((await store.search(q, 7, "big")).map(r => [r.id, r.score]));
+      expect((store as any).matrixCache.has("big")).toBe(true);
+
+      const s = await storeWithBudget("0.001"); // 5000 x 384 x 4 bytes is far above it
+      const build = s.rankStreaming.bind(store);
+      let streamed = 0;
+      s.rankStreaming = (...args: unknown[]) => { streamed++; return build(...args); };
+      for (let i = 0; i < queries.length; i++) {
+        expect((await store.search(queries[i], 7, "big")).map(r => [r.id, r.score])).toEqual(viaMatrix[i]);
+      }
+      expect(streamed).toBe(queries.length);
+      expect(s.matrixCache.size).toBe(0);
+
+      const emb = generateMockEmbedding("stream doc 42");
+      expect((await store.searchByEmbedding(emb, 3, "big"))[0].content).toBe("stream doc 42");
+      expect(streamed).toBe(queries.length + 1);
+    }, 30000);
+
+    test("does not cache a matrix larger than the budget, but still answers", async () => {
+      const s = await storeWithBudget("0.001");
+      const results = await store.search("doc of a", 1, "a");
+      expect(results[0].id).toBe("a1");
+      expect(s.matrixCache.size).toBe(0);
+    });
+  });
+
   // ── Project Management ─────────────────────────────────────
   describe("listProjects", () => {
     test("lists all projects with document counts", async () => {
