@@ -35,11 +35,12 @@ export interface ScoredIndex {
 }
 
 /**
- * Pack rows into a matrix. Rows whose dimension differs from the most common
- * one (e.g. leftovers from a previous embedding model) are skipped: comparing
- * vectors of different sizes yields meaningless scores.
+ * Pack rows into a matrix. Rows whose dimension differs from `forcedDim`, or
+ * by default from the most common one (e.g. leftovers from a previous
+ * embedding model), are skipped: comparing vectors of different sizes yields
+ * meaningless scores.
  */
-export function buildEmbeddingMatrix(rows: EmbeddingRow[]): EmbeddingMatrix {
+export function buildEmbeddingMatrix(rows: EmbeddingRow[], forcedDim?: number): EmbeddingMatrix {
   const dimCounts = new Map<number, number>();
   let missing = 0;
   for (const row of rows) {
@@ -50,10 +51,15 @@ export function buildEmbeddingMatrix(rows: EmbeddingRow[]): EmbeddingMatrix {
 
   let dim = 0;
   let best = 0;
-  for (const [d, count] of dimCounts) {
-    if (count > best) {
-      best = count;
-      dim = d;
+  if (forcedDim !== undefined) {
+    dim = forcedDim;
+    best = dimCounts.get(forcedDim) ?? 0;
+  } else {
+    for (const [d, count] of dimCounts) {
+      if (count > best) {
+        best = count;
+        dim = d;
+      }
     }
   }
 
