@@ -275,6 +275,48 @@ describe("SQLiteVectorStore", () => {
     });
   });
 
+  // The packed embedding matrix is cached per project: every write path must
+  // invalidate it, or searches would return stale or deleted chunks.
+  describe("search cache invalidation", () => {
+    beforeEach(async () => {
+      await store.addDocument("doc1", "TypeScript programming language", { projectId: "p1" });
+      await store.addDocument("doc2", "JavaScript runtime environment", { projectId: "p1" });
+      await store.search("warm the cache", 10, "p1");
+    });
+
+    test("sees documents added after a search", async () => {
+      await store.addDocuments([{ id: "doc3", content: "Rust systems", metadata: { projectId: "p1" } }]);
+      const ids = (await store.search("Rust systems", 10, "p1")).map(r => r.id);
+      expect(ids).toContain("doc3");
+      expect(ids[0]).toBe("doc3");
+    });
+
+    test("drops documents deleted after a search", async () => {
+      await store.delete("doc1");
+      const ids = (await store.search("TypeScript programming language", 10, "p1")).map(r => r.id);
+      expect(ids).toEqual(["doc2"]);
+    });
+
+    test("sees writes made through a collection", async () => {
+      const collection = await store.getCollection("p1");
+      await collection.add([{ id: "doc9", content: "Go concurrency", metadata: {} }]);
+      expect((await store.search("Go concurrency", 1, "p1"))[0].id).toBe("doc9");
+
+      await collection.delete(["doc9"]);
+      expect((await store.search("Go concurrency", 10, "p1")).map(r => r.id)).not.toContain("doc9");
+    });
+
+    test("sees writes committed by another connection", async () => {
+      const { Database } = await import("bun:sqlite");
+      const other = new Database(testDbPath);
+      other.prepare("DELETE FROM vector_documents WHERE id = ?").run("doc2");
+      other.close();
+
+      const ids = (await store.search("JavaScript runtime environment", 10, "p1")).map(r => r.id);
+      expect(ids).toEqual(["doc1"]);
+    });
+  });
+
   // ── Project Management ─────────────────────────────────────
   describe("listProjects", () => {
     test("lists all projects with document counts", async () => {
